@@ -960,6 +960,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+        // 部分上下文 (如纯编码器) 没有 KV 缓存, 遇到 decode 时直接退回 encode()
         return encode(batch_inp);
     }
 
@@ -975,9 +976,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const int64_t n_embd  = hparams.n_embd;
 
     // when computing embeddings, all tokens are output
-    const bool output_all = cparams.embeddings;
+    const bool output_all = cparams.embeddings; // 当请求生成 embedding 时, 每个 token 都要输出
 
-    if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, output_all)) {
+    if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, output_all)) { // 初始化批次描述, 划分 micro-batch 并绑定 KV 缓存
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -1010,12 +1011,12 @@ int llama_context::decode(const llama_batch & batch_inp) {
     bool did_optimize = false;
 
     // handle any pending shifts/copies
-    memory_update(false);
+    memory_update(false); // 下发之前积累的 KV 缓存迁移/裁剪操作, 保证当前 batch 可用
 
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
+        mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all); // 向 KV 管理器申请能容纳该 batch 的分片 (ubatch)
         if (!mctx) {
             return -2;
         }
@@ -1035,7 +1036,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     if (!did_optimize) {
                         did_optimize = true;
 
-                        if (memory_update(true)) {
+                        if (memory_update(true)) { // 尝试触发缓存压缩/换入后重试
                             LLAMA_LOG_DEBUG("%s: retrying batch size %d after cache optimization\n", __func__, balloc->get_n_tokens());
 
                             continue;
@@ -1058,7 +1059,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     }
 
     // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
+    if (output_reserve(n_outputs_all) < n_outputs_all) { // 预留 logits/embedding 输出缓冲区, 避免重复分配
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
@@ -1066,7 +1067,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     int64_t n_outputs_prev = 0;
 
     do {
-        const auto & ubatch = mctx->get_ubatch();
+        const auto & ubatch = mctx->get_ubatch(); // 每次循环处理一个 micro-batch, 包含实际送入图计算的 token
 
         // count the outputs in this ubatch
         {
@@ -1085,10 +1086,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
 
         ggml_status status;
-        const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
+        const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_DECODER, mctx.get(), status); // 构建并提交推理计算图, 返回图执行结果句柄
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+            // 图执行失败 (如 OOM/手动取消), 需要回滚当前 ubatch 对 KV 缓存的写入
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
                 pos_min[s] = std::numeric_limits<llama_pos>::max();
@@ -1124,7 +1126,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
         //}
 
         auto * t_logits = res->get_logits();
-        auto * t_embd   = cparams.embeddings ? res->get_embd() : nullptr;
+        auto * t_embd   = cparams.embeddings ? res->get_embd() : nullptr; // 如果请求 embedding, 同步取出 embedding 张量
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
@@ -1141,7 +1143,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits_size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float)); // 非阻塞地把 GPU/后端 logits 拷贝到主机缓冲区
             }
         }
 
@@ -1160,7 +1162,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                         if (n_outputs) {
                             GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                             GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd <= (int64_t) embd_size);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd*sizeof(float));
+                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd*sizeof(float)); // 同步 token embedding, 支持继续做 rerank/语义检索
                         }
                     } break;
                 case LLAMA_POOLING_TYPE_MEAN:
@@ -1229,6 +1231,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
             // TODO: is there something more efficient which also minimizes swaps?
             // selection sort, to minimize swaps (from https://en.wikipedia.org/wiki/Selection_sort)
+            // 如果输出顺序被调度器打乱, 通过选择排序恢复到用户原始顺序, 并记录需要延后应用的交换序列
             for (uint32_t i = 0; i < n_outputs - 1; ++i) {
                 uint32_t j_min = i;
                 for (uint32_t j = i + 1; j < n_outputs; ++j) {
